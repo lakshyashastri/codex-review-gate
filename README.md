@@ -33,6 +33,9 @@ For an immutable installation, replace the release tag with its full commit SHA 
 | ------------------------ | --------------------- | -------------------------------------------------------------------------------------------------------- |
 | `protected-branches`     | `main`                | Exact branch names, separated by commas or newlines. No wildcards.                                       |
 | `review-timeout-minutes` | `0` (strict)          | Optionally pass without a verified review after 1–60 minutes. Requires the default GitHub Actions token. |
+| `skip-authors`           | empty                 | GitHub logins whose PRs need no Codex review, e.g. `renovate[bot]`. See below.                           |
+| `skip-branches`          | empty                 | Head branches of this repository whose PRs need no Codex review. See below.                              |
+| `skip-labels`            | empty                 | Labels that let a single PR pass without a Codex review. See below.                                      |
 | `pull-request-number`    | Inferred from event   | Explicit PR number for a manual run. The example supplies its `pr` input.                                |
 | `github-token`           | `${{ github.token }}` | Repository token with the permissions below. The default GitHub Actions token is sufficient.             |
 
@@ -45,6 +48,45 @@ permissions:
 ```
 
 The merge requirement is the **commit status** named `Codex review (<branch>)`, not the workflow job named “Update Codex review status”. A successful workflow run can still leave that commit status pending while Codex reviews the PR.
+
+## Skipping authors
+
+Dependency bots such as Renovate or Dependabot often open most PRs, and reviewing them with Codex is rarely useful. Codex also ignores `@codex review` requests posted by bots. List their logins to let their PRs pass immediately:
+
+```yaml
+- uses: lakshyashastri/codex-review-gate@v0.2.0
+  with:
+    protected-branches: main
+    skip-authors: |
+      renovate[bot]
+      dependabot[bot]
+```
+
+The status succeeds with “Codex review not required for PRs by renovate[bot].” Matching uses the PR author's GitHub login, exact and case-insensitive, without wildcards. It is not affected by PR titles, bodies or branch names.
+
+**A skipped author is a review bypass for the whole PR.** The gate does not check who pushed later commits to that PR. Only list accounts whose PRs you would merge without a Codex review, and keep your other required checks enabled.
+
+### Skipping branches
+
+Release PRs are often opened with a personal token, so their author is a maintainer and cannot be skipped by login. List their head branches instead:
+
+```yaml
+skip-branches: release-please--branches--main
+```
+
+Only branches of the repository itself match, exact and without wildcards. A PR from a fork never matches, even with the same branch name. The same bypass warning applies: anyone who can push to that branch can merge without a Codex review.
+
+### Skipping by label
+
+To let a single PR pass without a Codex review, add a label to it:
+
+```yaml
+skip-labels: skip-codex-review
+```
+
+Label names match case-insensitively, like GitHub labels. Add `labeled` and `unlabeled` to the `pull_request_target` types (the example workflow does), so adding or removing the label updates the status right away. Removing the label makes the PR wait for a review again.
+
+Only people with triage or write access can label PRs, so outside contributors cannot skip the review themselves. Anyone who can label can bypass it, though.
 
 ## Optional review timeout
 

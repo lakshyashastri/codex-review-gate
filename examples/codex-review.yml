@@ -1,7 +1,7 @@
 name: Codex review gate
 on:
   pull_request_target:
-    types: [opened, reopened, synchronize, ready_for_review, edited, closed]
+    types: [opened, reopened, synchronize, ready_for_review, edited, closed, labeled, unlabeled]
   issue_comment:
     types: [created, edited, deleted]
   workflow_dispatch:
@@ -33,4 +33,6 @@ jobs:
           protected-branches: main
           # Optional: pass after 12 minutes without a verified review. Strict by default.
           # review-timeout-minutes: '12'
+          # Optional: PRs by these logins need no Codex review.
+          # skip-authors: renovate[bot]
           pull-request-number: ${{ inputs.pr }}

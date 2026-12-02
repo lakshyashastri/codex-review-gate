@@ -187,6 +187,9 @@ async function updateReviewStatus({
   number,
   protectedBranches,
   reviewTimeoutMinutes,
+  skipAuthors = [],
+  skipBranches = [],
+  skipLabels = [],
   now,
   sleep,
 }) {
@@ -198,6 +201,18 @@ async function updateReviewStatus({
   const headSha = pull.head.sha;
   const baseRef = pull.base.ref;
   const statusContext = `Codex review (${baseRef})`;
+  const author = pull.user?.login ?? '';
+  const headRef = pull.head.ref ?? '';
+  // Only branches of this repository count: anyone can name a fork branch the same way.
+  const sameRepo = pull.head.repo?.full_name?.toLowerCase() === `${owner}/${repo}`.toLowerCase();
+  const skipReason = skipAuthors.includes(author.toLowerCase())
+    ? `PRs by ${author}`
+    : sameRepo && skipBranches.includes(headRef)
+      ? `PRs from branch ${headRef}`
+      : null;
+  const skipLabel = (pull.labels ?? [])
+    .map((label) => label.name ?? '')
+    .find((name) => skipLabels.includes(name.toLowerCase()));
   const isCurrent = async () => {
     const latest = await getPull();
     return latest.state === 'open' && latest.head.sha === headSha && latest.base.ref === baseRef;
@@ -218,6 +233,18 @@ async function updateReviewStatus({
     });
   };
   try {
+    // Consumers opt in per author, e.g. dependency bots whose PRs need no Codex review.
+    // The author is GitHub's PR author identity, not a value taken from PR content.
+    if (skipReason || skipLabel) {
+      const result = {
+        state: 'success',
+        description: skipReason
+          ? `Codex review not required for ${skipReason}.`
+          : `Codex review skipped by label ${skipLabel}.`,
+      };
+      if (await publish(result)) core.info(result.description);
+      return;
+    }
     if (
       !(await publish({ state: 'pending', description: 'Checking Codex review of this commit.' }))
     )
@@ -277,10 +304,18 @@ export default async function runGate({
   core,
   protectedBranches = ['main'],
   reviewTimeoutMinutes = 0,
+  skipAuthors = [],
+  skipBranches = [],
+  skipLabels = [],
   now = Date.now,
   sleep = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)),
 }) {
   reviewTimeoutMinutes = parseReviewTimeoutMinutes(String(reviewTimeoutMinutes));
+  skipAuthors = parseSkipAuthors(Array.isArray(skipAuthors) ? skipAuthors.join(',') : skipAuthors);
+  skipBranches = parseSkipBranches(
+    Array.isArray(skipBranches) ? skipBranches.join(',') : skipBranches,
+  );
+  skipLabels = parseSkipLabels(Array.isArray(skipLabels) ? skipLabels.join('\n') : skipLabels);
   if (context.serverUrl !== 'https://github.com')
     throw new Error(
       'This action supports GitHub.com only; its Codex bot identity is GitHub.com-specific.',
@@ -318,6 +353,9 @@ export default async function runGate({
         number: pr,
         protectedBranches,
         reviewTimeoutMinutes,
+        skipAuthors,
+        skipBranches,
+        skipLabels,
         now,
         sleep,
       }),
@@ -349,4 +387,45 @@ export function parseReviewTimeoutMinutes(value = '0') {
   if (!/^(0|[1-9][0-9]*)$/.test(value) || Number(value) > 60)
     throw new Error('review-timeout-minutes must be an integer from 0 to 60 (0 disables timeout).');
   return Number(value);
+}
+
+// Exact GitHub logins, separated by commas or newlines, e.g. renovate[bot]. Matching is
+// case-insensitive like GitHub logins. Empty (the default) skips no one.
+export function parseSkipAuthors(value = '') {
+  const authors = [
+    ...new Set(
+      value
+        .split(/[\r\n,]+/)
+        .map((name) => name.trim().toLowerCase())
+        .filter(Boolean),
+    ),
+  ];
+  if (authors.some((name) => !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\[bot\])?$/.test(name)))
+    throw new Error(
+      'skip-authors must contain literal GitHub logins (e.g. renovate[bot]), separated by commas or newlines.',
+    );
+  return authors;
+}
+
+// Exact head branch names of this repository, separated by commas or newlines, e.g. the
+// branch release-please opens its release PRs from. No wildcards. Empty skips no branch.
+export function parseSkipBranches(value = '') {
+  if (!value.trim()) return [];
+  return parseBranches(value);
+}
+
+// Label names, one per line or separated by commas, matched case-insensitively like GitHub
+// labels. Empty skips no label. Spaces inside a name are kept.
+export function parseSkipLabels(value = '') {
+  const labels = [
+    ...new Set(
+      value
+        .split(/[\r\n,]+/)
+        .map((name) => name.trim().toLowerCase())
+        .filter(Boolean),
+    ),
+  ];
+  if (labels.some((name) => name.length > 50))
+    throw new Error('skip-labels must contain label names of at most 50 characters.');
+  return labels;
 }

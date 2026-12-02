@@ -10,6 +10,9 @@ import runGate, {
   reviewDecision,
   parseBranches,
   parseReviewTimeoutMinutes,
+  parseSkipAuthors,
+  parseSkipBranches,
+  parseSkipLabels,
 } from '../src/gate.mjs';
 
 const HEAD = '2db9380083cb439a58d3e9b0b9631bbfb50394e4';
@@ -55,6 +58,10 @@ function setup({
   openPulls = [],
   protectedBranches = ['dev', 'main'],
   reviewTimeoutMinutes = 0,
+  skipAuthors = [],
+  skipBranches = [],
+  skipLabels = [],
+  pull = PULL,
   now = Date.now,
   sleep,
   statusHistory = [],
@@ -67,7 +74,7 @@ function setup({
     reactions: vi.fn().mockResolvedValue(reactions),
     commentReactions: vi.fn().mockResolvedValue(commentReactions),
     commit: vi.fn().mockResolvedValue({ data: { sha: HEAD } }),
-    pull: vi.fn().mockResolvedValue({ data: PULL }),
+    pull: vi.fn().mockResolvedValue({ data: pull }),
     statuses: vi
       .fn()
       .mockImplementation(({ ref }) =>
@@ -116,6 +123,9 @@ function setup({
         core: { info: vi.fn() },
         protectedBranches,
         reviewTimeoutMinutes,
+        skipAuthors,
+        skipBranches,
+        skipLabels,
         now,
         sleep,
       }),
@@ -518,7 +528,10 @@ describe('composite action entry point', () => {
     ['github', 'context', 'core'],
     { importModuleDynamically: constants.USE_MAIN_CONTEXT_DEFAULT_LOADER },
   );
-  const runAction = (fixture, pr = '', timeout = '0') => {
+  const runAction = (fixture, pr = '', timeout = '0', skip = '') => {
+    vi.stubEnv('CODEX_GATE_SKIP_AUTHORS', skip);
+    vi.stubEnv('CODEX_GATE_SKIP_BRANCHES', '');
+    vi.stubEnv('CODEX_GATE_SKIP_LABELS', '');
     vi.stubEnv('CODEX_GATE_ACTION_PATH', fileURLToPath(new URL('..', import.meta.url)));
     vi.stubEnv('CODEX_GATE_BRANCHES', 'develop');
     vi.stubEnv('CODEX_GATE_PR', pr);
@@ -584,6 +597,33 @@ describe('composite action entry point', () => {
         description: expect.stringContaining('wait expired after 12 min'),
       }),
     );
+  });
+
+  it('wires the skip-authors input into the action', async () => {
+    const fixture = setup({ comments: [] });
+    fixture.api.pull.mockResolvedValue({
+      data: { ...PULL, base: { ref: 'develop' }, user: { login: 'renovate[bot]' } },
+    });
+    const { github, context } = fixture;
+    vi.stubEnv('CODEX_GATE_ACTION_PATH', fileURLToPath(new URL('..', import.meta.url)));
+    vi.stubEnv('CODEX_GATE_BRANCHES', 'develop');
+    vi.stubEnv('CODEX_GATE_PR', '');
+    vi.stubEnv('CODEX_GATE_REVIEW_TIMEOUT', '0');
+    vi.stubEnv('CODEX_GATE_SKIP_AUTHORS', 'dependabot[bot]\nrenovate[bot]');
+    vi.stubEnv('CODEX_GATE_SKIP_BRANCHES', 'release-please--branches--main');
+    await execute(github, context, { info: vi.fn() });
+    expect(fixture.api.status).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        state: 'success',
+        description: 'Codex review not required for PRs by renovate[bot].',
+      }),
+    );
+  });
+
+  it('rejects invalid skip-authors input before reaching GitHub', async () => {
+    const fixture = setup();
+    await expect(runAction(fixture, '', '0', 'renovate*')).rejects.toThrow('skip-authors');
+    expect(fixture.api.pull).not.toHaveBeenCalled();
   });
 
   it('rejects invalid timeout input before reaching GitHub', async () => {
@@ -808,6 +848,231 @@ describe('optional review timeout', () => {
     await expect(fixture.run()).rejects.toThrow('GitHub Actions token');
     expect(fixture.api.status).toHaveBeenLastCalledWith(
       expect.objectContaining({ state: 'error' }),
+    );
+  });
+});
+
+describe('skipped authors', () => {
+  const renovatePull = { ...PULL, user: { login: 'renovate[bot]', type: 'Bot' } };
+
+  it('accepts literal logins, case-insensitively, separated by commas or newlines', () => {
+    expect(parseSkipAuthors('')).toEqual([]);
+    expect(parseSkipAuthors('Renovate[bot], dependabot[bot]\nsome-user')).toEqual([
+      'renovate[bot]',
+      'dependabot[bot]',
+      'some-user',
+    ]);
+  });
+
+  it.each(['renovate*', 'renovate[bot', 'a b', '-user', 'user-', '[bot]', 'x"y'])(
+    'rejects %s',
+    (value) => {
+      expect(() => parseSkipAuthors(value)).toThrow('skip-authors');
+    },
+  );
+
+  it('publishes success without review evidence for a configured author', async () => {
+    const fixture = setup({ comments: [], skipAuthors: ['renovate[bot]'], pull: renovatePull });
+    await fixture.run();
+    expect(fixture.api.status).toHaveBeenCalledTimes(1);
+    expect(fixture.api.status).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        sha: HEAD,
+        context: 'Codex review (dev)',
+        state: 'success',
+        description: 'Codex review not required for PRs by renovate[bot].',
+      }),
+    );
+    expect(fixture.api.comments).not.toHaveBeenCalled();
+  });
+
+  it('matches GitHub logins case-insensitively', async () => {
+    const fixture = setup({
+      comments: [],
+      skipAuthors: 'RENOVATE[bot]',
+      pull: { ...PULL, user: { login: 'Renovate[bot]' } },
+    });
+    await fixture.run();
+    expect(fixture.api.status).toHaveBeenLastCalledWith(
+      expect.objectContaining({ state: 'success' }),
+    );
+  });
+
+  it('still requires a review from authors that are not configured', async () => {
+    const fixture = setup({
+      comments: [],
+      skipAuthors: ['renovate[bot]'],
+      pull: { ...PULL, user: { login: 'renovate-fan' } },
+    });
+    await fixture.run();
+    expect(fixture.api.status).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        state: 'pending',
+        description: 'Waiting for Codex to review this commit.',
+      }),
+    );
+  });
+
+  it('skips no one by default', async () => {
+    const fixture = setup({ comments: [], pull: renovatePull });
+    await fixture.run();
+    expect(fixture.api.status).toHaveBeenLastCalledWith(
+      expect.objectContaining({ state: 'pending' }),
+    );
+  });
+
+  it('still ignores unconfigured target branches', async () => {
+    const fixture = setup({
+      skipAuthors: ['renovate[bot]'],
+      pull: { ...renovatePull, base: { ref: 'feature' } },
+    });
+    await fixture.run();
+    expect(fixture.api.status).not.toHaveBeenCalled();
+  });
+
+  it('does not publish success if a new commit arrives first', async () => {
+    const fixture = setup({ skipAuthors: ['renovate[bot]'], pull: renovatePull });
+    fixture.api.pull
+      .mockResolvedValueOnce({ data: renovatePull })
+      .mockResolvedValue({ data: { ...renovatePull, head: { sha: OTHER_HEAD } } });
+    await fixture.run();
+    expect(fixture.api.status).not.toHaveBeenCalled();
+  });
+});
+
+describe('skipped branches', () => {
+  const RELEASE = 'release-please--branches--main';
+  const releasePull = {
+    ...PULL,
+    user: { login: 'maintainer' },
+    head: { sha: HEAD, ref: RELEASE, repo: { full_name: 'example/game' } },
+  };
+
+  it('accepts literal branch names and defaults to none', () => {
+    expect(parseSkipBranches('')).toEqual([]);
+    expect(parseSkipBranches(`${RELEASE}, other`)).toEqual([RELEASE, 'other']);
+    expect(() => parseSkipBranches('release-*')).toThrow('literal branch names');
+  });
+
+  it('publishes success without review evidence for a configured head branch', async () => {
+    const fixture = setup({ comments: [], skipBranches: [RELEASE], pull: releasePull });
+    await fixture.run();
+    expect(fixture.api.status).toHaveBeenCalledTimes(1);
+    expect(fixture.api.status).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        state: 'success',
+        description: `Codex review not required for PRs from branch ${RELEASE}.`,
+      }),
+    );
+  });
+
+  it('never skips a same-named branch from a fork', async () => {
+    const fixture = setup({
+      comments: [],
+      skipBranches: [RELEASE],
+      pull: { ...releasePull, head: { ...releasePull.head, repo: { full_name: 'someone/game' } } },
+    });
+    await fixture.run();
+    expect(fixture.api.status).toHaveBeenLastCalledWith(
+      expect.objectContaining({ state: 'pending' }),
+    );
+  });
+
+  it('matches branch names exactly', async () => {
+    const fixture = setup({
+      comments: [],
+      skipBranches: [RELEASE],
+      pull: { ...releasePull, head: { ...releasePull.head, ref: `${RELEASE}-2` } },
+    });
+    await fixture.run();
+    expect(fixture.api.status).toHaveBeenLastCalledWith(
+      expect.objectContaining({ state: 'pending' }),
+    );
+  });
+
+  it('wires the skip-branches input into the action', async () => {
+    const fixture = setup({ comments: [] });
+    fixture.api.pull.mockResolvedValue({ data: { ...releasePull, base: { ref: 'develop' } } });
+    vi.stubEnv('CODEX_GATE_ACTION_PATH', fileURLToPath(new URL('..', import.meta.url)));
+    vi.stubEnv('CODEX_GATE_BRANCHES', 'develop');
+    vi.stubEnv('CODEX_GATE_PR', '');
+    vi.stubEnv('CODEX_GATE_REVIEW_TIMEOUT', '0');
+    vi.stubEnv('CODEX_GATE_SKIP_AUTHORS', '');
+    vi.stubEnv('CODEX_GATE_SKIP_BRANCHES', RELEASE);
+    const action = parse(readFileSync(new URL('../action.yml', import.meta.url), 'utf8'));
+    const execute = compileFunction(
+      `return (async () => { ${action.runs.steps[0].with.script} })()`,
+      ['github', 'context', 'core'],
+      { importModuleDynamically: constants.USE_MAIN_CONTEXT_DEFAULT_LOADER },
+    );
+    await execute(fixture.github, fixture.context, { info: vi.fn() });
+    expect(fixture.api.status).toHaveBeenLastCalledWith(
+      expect.objectContaining({ state: 'success', context: 'Codex review (develop)' }),
+    );
+  });
+});
+
+describe('skipped labels', () => {
+  const labeled = (...names) => ({ ...PULL, labels: names.map((name) => ({ name })) });
+
+  it('accepts label names with spaces and defaults to none', () => {
+    expect(parseSkipLabels('')).toEqual([]);
+    expect(parseSkipLabels('skip-codex-review\nNo Review Needed')).toEqual([
+      'skip-codex-review',
+      'no review needed',
+    ]);
+    expect(() => parseSkipLabels('x'.repeat(51))).toThrow('skip-labels');
+  });
+
+  it('publishes success when the PR carries a configured label', async () => {
+    const fixture = setup({
+      comments: [],
+      skipLabels: ['skip-codex-review'],
+      pull: labeled('bug', 'Skip-Codex-Review'),
+    });
+    await fixture.run();
+    expect(fixture.api.status).toHaveBeenCalledTimes(1);
+    expect(fixture.api.status).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        state: 'success',
+        description: 'Codex review skipped by label Skip-Codex-Review.',
+      }),
+    );
+  });
+
+  it('still requires a review when no configured label is present', async () => {
+    const fixture = setup({
+      comments: [],
+      skipLabels: ['skip-codex-review'],
+      pull: labeled('bug'),
+    });
+    await fixture.run();
+    expect(fixture.api.status).toHaveBeenLastCalledWith(
+      expect.objectContaining({ state: 'pending' }),
+    );
+  });
+
+  it('wires the skip-labels input into the action', async () => {
+    const fixture = setup({ comments: [] });
+    fixture.api.pull.mockResolvedValue({
+      data: { ...labeled('skip-codex-review'), base: { ref: 'develop' } },
+    });
+    vi.stubEnv('CODEX_GATE_ACTION_PATH', fileURLToPath(new URL('..', import.meta.url)));
+    vi.stubEnv('CODEX_GATE_BRANCHES', 'develop');
+    vi.stubEnv('CODEX_GATE_PR', '');
+    vi.stubEnv('CODEX_GATE_REVIEW_TIMEOUT', '0');
+    vi.stubEnv('CODEX_GATE_SKIP_AUTHORS', '');
+    vi.stubEnv('CODEX_GATE_SKIP_BRANCHES', '');
+    vi.stubEnv('CODEX_GATE_SKIP_LABELS', 'skip-codex-review');
+    const action = parse(readFileSync(new URL('../action.yml', import.meta.url), 'utf8'));
+    const execute = compileFunction(
+      `return (async () => { ${action.runs.steps[0].with.script} })()`,
+      ['github', 'context', 'core'],
+      { importModuleDynamically: constants.USE_MAIN_CONTEXT_DEFAULT_LOADER },
+    );
+    await execute(fixture.github, fixture.context, { info: vi.fn() });
+    expect(fixture.api.status).toHaveBeenLastCalledWith(
+      expect.objectContaining({ state: 'success', context: 'Codex review (develop)' }),
     );
   });
 });
